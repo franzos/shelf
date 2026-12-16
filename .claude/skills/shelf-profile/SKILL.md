@@ -86,7 +86,12 @@ preserve_mtime = true                             # default true; stamp dst with
 # video = "{yyyy}/{mm}/videos"
 # [output.filename_for]
 # video = "{yyyy}-{mm}-{dd}_vid_{seq:05}"
+
+[post_run]                                        # optional; after a non-dry-run `shelf run`
+command = ["vitrine", "index"]                    # argv list, no shell; must not be empty
 ```
+
+`[post_run]` gets `SHELF_RUN_ID`, `SHELF_PROFILE`, `SHELF_STATE_DB` (absolute path), `SHELF_PLACED` (files placed by this run) and `SHELF_OUTPUTS` (output paths joined with `:`) in its environment, and inherits stdout and stderr. It never runs on `--dry-run`, `plan`, or `revert`. A command that can't be started or exits non-zero prints a warning; the run's exit code is unchanged.
 
 ### Template tokens
 

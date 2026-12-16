@@ -31,6 +31,8 @@ pub enum ValidationError {
         template: String,
         reason: String,
     },
+    #[error("`post_run.command` must start with a non-empty program name")]
+    EmptyPostRunCommand,
 }
 
 /// Crate-wide error type. Validation problems are collected into a single

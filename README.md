@@ -186,7 +186,12 @@ on_conflict = "rename"    # skip | rename | replace | hash-suffix
 preserve_mtime = true     # default
 directory = "{yyyy}/{mm}"
 filename  = "{yyyy}-{mm}-{dd}_{seq:05}"
+
+[post_run]                # optional
+command = ["vitrine", "index"]
 ```
+
+`[post_run]` runs `command` (an argv list, no shell) after a `shelf run` has placed files and recorded its run. It doesn't run on `--dry-run`, `plan`, or `revert`. The command inherits stdout and stderr and gets `SHELF_RUN_ID`, `SHELF_PROFILE`, `SHELF_STATE_DB` (absolute path), `SHELF_PLACED` (files placed by this run) and `SHELF_OUTPUTS` (output paths joined with `:`). If the command can't be started or exits non-zero, shelf prints a warning and the run's exit code is unchanged.
 
 ## A note on safety
 

@@ -3,9 +3,12 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::apply::{ApplyReport, apply};
-use crate::config::{Profile, ProfileEntry, discover_profiles, load_profile, resolve_profile};
+use crate::config::{
+    PostRun, Profile, ProfileEntry, discover_profiles, load_profile, resolve_profile,
+};
 use crate::error::{Error, Result};
 use crate::health::{HealthReport, check as run_health_checks};
 use crate::plan::{HealthEntry, HealthKind, Plan, PlannedAction, plan};
@@ -131,6 +134,20 @@ pub fn run<W: Write, E: Write>(
         health: plan.health.len() as u64,
     };
     state.finish_run(run_id, &counts)?;
+
+    if let Some(hook) = &profile.post_run {
+        // The hook inherits stdout; keep the plan lines ahead of its output.
+        out.flush().map_err(io_stdout)?;
+        run_post_run_hook(
+            hook,
+            &resolved_name,
+            &profile,
+            state.db_path(),
+            run_id,
+            report.placed,
+            err,
+        )?;
+    }
 
     Ok(RunOutcome {
         plan,
@@ -677,6 +694,42 @@ fn write_summary_apply<E: Write>(plan: &Plan, report: &ApplyReport, err: &mut E)
         health = plan.health.len(),
     )
     .map_err(io_stderr)
+}
+
+/// Run the profile's `post_run` command. Spawn failures and non-zero exits
+/// become a warning on `err`; they never fail the run.
+fn run_post_run_hook<E: Write>(
+    hook: &PostRun,
+    profile_name: &str,
+    profile: &Profile,
+    db_path: &Path,
+    run_id: RunId,
+    placed: u64,
+    err: &mut E,
+) -> Result<()> {
+    let Some((program, args)) = hook.command.split_first() else {
+        return Ok(());
+    };
+    let db_path = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let result = std::env::join_paths(profile.outputs.iter().map(|o| &o.path))
+        .map_err(|e| e.to_string())
+        .and_then(|outputs| {
+            Command::new(program)
+                .args(args)
+                .env("SHELF_RUN_ID", run_id.0.to_string())
+                .env("SHELF_PROFILE", profile_name)
+                .env("SHELF_STATE_DB", &db_path)
+                .env("SHELF_PLACED", placed.to_string())
+                .env("SHELF_OUTPUTS", outputs)
+                .status()
+                .map_err(|e| e.to_string())
+        });
+    let problem = match result {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(e) => e,
+    };
+    writeln!(err, "warning: post_run `{program}` failed: {problem}").map_err(io_stderr)
 }
 
 fn tally(actions: &[PlannedAction]) -> (u64, u64, u64) {

@@ -47,6 +47,17 @@ pub struct Profile {
     /// Output destinations. TOML key `[[output]]`; required, non-empty.
     #[serde(rename = "output", default)]
     pub outputs: Vec<Output>,
+
+    /// Command run after a non-dry-run `shelf run` has finished.
+    #[serde(default)]
+    pub post_run: Option<PostRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PostRun {
+    /// Program and arguments, executed without a shell. Required, non-empty.
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +442,45 @@ preserve_mtime = false
 "#;
         let p: Profile = toml::from_str(toml_str).unwrap();
         assert!(!p.outputs[0].preserve_mtime);
+    }
+
+    #[test]
+    fn post_run_defaults_to_none() {
+        assert!(parse_str(PHOTOS_TOML).post_run.is_none());
+    }
+
+    #[test]
+    fn parses_post_run_command() {
+        let toml_str = format!("{INVOICES_TOML}\n[post_run]\ncommand = [\"vitrine\", \"index\"]\n");
+        let p = parse_str(&toml_str);
+        let hook = p.post_run.as_ref().expect("post_run");
+        assert_eq!(hook.command, vec!["vitrine", "index"]);
+        let errs = crate::config::validate::validate(&p);
+        assert!(errs.is_empty(), "expected clean validation, got {errs:?}");
+    }
+
+    #[test]
+    fn post_run_without_command_fails_to_parse() {
+        let toml_str = format!("{INVOICES_TOML}\n[post_run]\n");
+        let err = toml::from_str::<Profile>(&toml_str).unwrap_err();
+        assert!(
+            err.to_string().contains("command"),
+            "expected error to mention `command`, got: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_post_run_command_is_validation_error() {
+        for command in ["[]", "[\"\", \"index\"]"] {
+            let toml_str = format!("{INVOICES_TOML}\n[post_run]\ncommand = {command}\n");
+            let p = parse_str(&toml_str);
+            let errs = crate::config::validate::validate(&p);
+            assert_eq!(
+                errs,
+                vec![crate::error::ValidationError::EmptyPostRunCommand],
+                "command = {command}"
+            );
+        }
     }
 
     #[test]

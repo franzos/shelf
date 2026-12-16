@@ -767,3 +767,138 @@ fn revert_links_target_via_reverted_at_and_reverted_by() {
     assert!(reverted_at.is_some());
     assert!(reverted_by.is_some());
 }
+
+fn toml_array(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| format!("{s:?}")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+impl Fixture {
+    fn append_profile(&self, extra: &str) {
+        let path = self.config_dir.join("photos.toml");
+        let mut toml = fs::read_to_string(&path).unwrap();
+        toml.push_str(extra);
+        fs::write(&path, toml).unwrap();
+    }
+
+    /// Hook that dumps its `SHELF_*` environment into `env_file`.
+    fn with_env_dump_hook(&self) -> PathBuf {
+        let env_file = self._tmp.path().join("hook-env.txt");
+        let script = "env | grep '^SHELF_' > \"$0\"";
+        let command = toml_array(&["sh", "-c", script, &env_file.to_string_lossy()]);
+        self.append_profile(&format!("\n[post_run]\ncommand = {command}\n"));
+        env_file
+    }
+}
+
+fn read_env_dump(path: &Path) -> std::collections::BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn post_run_hook_fires_on_run_with_env() {
+    let fx = Fixture::new("copy");
+    let archive = fx._tmp.path().join("archive");
+    fx.append_profile(&format!(
+        r#"
+[[output]]
+name = "archive"
+path = "{}"
+directory = "{{yyyy}}"
+filename = "{{yyyy}}-{{mm}}-{{dd}}_{{seq:05}}"
+"#,
+        archive.display()
+    ));
+    let env_file = fx.with_env_dump_hook();
+    fx.stage_jpegs(&["a.jpg", "b.jpg"]);
+
+    fx.cmd().args(["run", "photos"]).assert().success();
+
+    let run_id: i64 = fx
+        .conn()
+        .query_row("SELECT id FROM runs ORDER BY id DESC LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let env = read_env_dump(&env_file);
+    assert_eq!(env["SHELF_RUN_ID"], run_id.to_string());
+    assert_eq!(env["SHELF_PROFILE"], "photos");
+    assert_eq!(env["SHELF_STATE_DB"], fx.state_db.display().to_string());
+    assert_eq!(env["SHELF_PLACED"], "4");
+    assert_eq!(
+        env["SHELF_OUTPUTS"],
+        format!("{}:{}", fx.output.display(), archive.display())
+    );
+}
+
+#[test]
+fn post_run_hook_does_not_fire_on_plan_or_dry_run() {
+    let fx = Fixture::new("copy");
+    let env_file = fx.with_env_dump_hook();
+    fx.stage_jpegs(&["a.jpg"]);
+
+    fx.cmd().args(["plan", "photos"]).assert().success();
+    fx.cmd()
+        .args(["run", "photos", "--dry-run"])
+        .assert()
+        .success();
+
+    assert!(!env_file.exists(), "hook must not fire on plan or dry-run");
+}
+
+#[test]
+fn post_run_hook_does_not_fire_on_revert() {
+    let fx = Fixture::new("copy");
+    let env_file = fx.with_env_dump_hook();
+    fx.stage_jpegs(&["a.jpg"]);
+    fx.cmd().args(["run", "photos"]).assert().success();
+    assert!(env_file.exists(), "hook fires on run");
+    fs::remove_file(&env_file).unwrap();
+
+    let id: i64 = fx
+        .conn()
+        .query_row("SELECT id FROM runs ORDER BY id DESC LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    fx.cmd()
+        .args(["revert", "photos", &id.to_string()])
+        .assert()
+        .success();
+
+    assert!(!env_file.exists(), "hook must not fire on revert");
+}
+
+#[test]
+fn failing_post_run_hook_warns_and_exits_zero() {
+    let fx = Fixture::new("copy");
+    fx.append_profile("\n[post_run]\ncommand = [\"sh\", \"-c\", \"exit 7\"]\n");
+    fx.stage_jpegs(&["a.jpg"]);
+
+    fx.cmd()
+        .args(["run", "photos"])
+        .assert()
+        .success()
+        .stderr(contains("warning: post_run `sh` failed").and(contains("7")));
+    assert_eq!(placed_files(&fx.output).len(), 1);
+}
+
+#[test]
+fn unspawnable_post_run_hook_warns_and_exits_zero() {
+    let fx = Fixture::new("copy");
+    fx.append_profile("\n[post_run]\ncommand = [\"/nonexistent/shelf-hook\"]\n");
+    fx.stage_jpegs(&["a.jpg"]);
+
+    fx.cmd()
+        .args(["run", "photos"])
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: post_run `/nonexistent/shelf-hook` failed",
+        ));
+}

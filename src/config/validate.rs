@@ -27,6 +27,12 @@ pub fn validate(profile: &Profile) -> Vec<ValidationError> {
     check_globs(profile, &mut errors);
     check_templates(profile, &mut errors);
 
+    if let Some(hook) = &profile.post_run
+        && hook.command.first().is_none_or(String::is_empty)
+    {
+        errors.push(ValidationError::EmptyPostRunCommand);
+    }
+
     errors
 }
 

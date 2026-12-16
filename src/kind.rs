@@ -123,6 +123,7 @@ mod tests {
             templates: Default::default(),
             state: Default::default(),
             outputs: Vec::new(),
+            post_run: None,
         };
         profile
             .extensions
