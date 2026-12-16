@@ -38,7 +38,7 @@ pub fn scan(
     filters: &Filters,
 ) -> Result<impl Iterator<Item = Result<ScannedFile>> + Send + 'static> {
     let include = build_globset(&filters.include)?;
-    let exclude = build_globset(&filters.exclude)?;
+    let exclude = build_exclude(&filters.exclude)?;
     let include = Arc::new(include);
     let exclude = Arc::new(exclude);
 
@@ -89,6 +89,18 @@ pub fn scan(
     });
 
     Ok(iter)
+}
+
+/// macOS metadata files (AppleDouble `._*`, Finder `.DS_Store`); never media.
+const DEFAULT_EXCLUDES: [&str; 2] = ["**/._*", "**/.DS_Store"];
+
+fn build_exclude(patterns: &[String]) -> Result<GlobSet> {
+    let all: Vec<String> = DEFAULT_EXCLUDES
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(patterns.iter().cloned())
+        .collect();
+    build_globset(&all)
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet> {
@@ -158,6 +170,27 @@ mod tests {
         let exc = build_globset(&["**/cache/**".to_string()]).unwrap();
         assert!(accepts(&inc, &exc, &p("a/b.jpg")));
         assert!(!accepts(&inc, &exc, &p("a/cache/b.jpg")));
+    }
+
+    #[test]
+    fn default_excludes_apply_with_empty_filters() {
+        let inc = build_globset(&[]).unwrap();
+        let exc = build_exclude(&[]).unwrap();
+        assert!(!accepts(&inc, &exc, &p("._IMG_1.jpg")));
+        assert!(!accepts(&inc, &exc, &p("a/._IMG_1.jpg")));
+        assert!(!accepts(&inc, &exc, &p(".DS_Store")));
+        assert!(!accepts(&inc, &exc, &p("a/.DS_Store")));
+        assert!(accepts(&inc, &exc, &p("a/IMG_1.jpg")));
+        assert!(accepts(&inc, &exc, &p("a/x._y.jpg")));
+    }
+
+    #[test]
+    fn default_excludes_stack_on_profile_excludes() {
+        let inc = build_globset(&["*.jpg".to_string()]).unwrap();
+        let exc = build_exclude(&["**/cache/**".to_string()]).unwrap();
+        assert!(!accepts(&inc, &exc, &p("a/._IMG_1.jpg")));
+        assert!(!accepts(&inc, &exc, &p("cache/b.jpg")));
+        assert!(accepts(&inc, &exc, &p("a/b.jpg")));
     }
 
     #[test]

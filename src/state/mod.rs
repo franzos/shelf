@@ -17,9 +17,11 @@
 pub mod runs;
 pub mod schema;
 
-pub use runs::{PlacementRow, RunCounts, RunId, RunRow, decode_from_paths, encode_from_paths};
+pub use runs::{
+    OutputRoot, PlacementRow, RunCounts, RunId, RunRow, decode_from_paths, encode_from_paths,
+};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -256,6 +258,19 @@ impl State {
     /// Bulk-load `(source_path → cached digest)`. The planner uses this once
     /// before the parallel compute phase so per-file probes happen in memory
     /// instead of through SQLite.
+    /// Every retired sha256 (hex), for the planner's in-memory check.
+    pub fn load_retired(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sha256 FROM retired")
+            .map_err(|e| self.sql_err(e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| self.sql_err(e))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| self.sql_err(e))
+    }
+
     pub fn load_hash_cache(&self) -> Result<HashMap<String, CachedFileEntry>> {
         let mut stmt = self
             .conn

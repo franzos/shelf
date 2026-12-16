@@ -8,7 +8,7 @@
 //! Candidates are buffered and sorted by `(taken_at ASC, source_path ASC)`
 //! before seq assignment so reruns produce identical plans.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -23,6 +23,7 @@ use crate::metadata::{DateSource, Metadata, extract};
 use crate::progress::Progress;
 use crate::scan::ScannedFile;
 use crate::sequence::Sequencer;
+use crate::sniff;
 use crate::state::{CachedFileEntry, FileId, PrepareBatch, State, source_path_key, stat_for_cache};
 use crate::template::{RenderContext, Template, substitute_seq};
 
@@ -64,6 +65,12 @@ pub enum PlannedAction {
         src: PathBuf,
         dst: PathBuf,
         output_name: String,
+    },
+    /// Source content was retired from this profile; never placed again.
+    SkipRetired {
+        src: PathBuf,
+        output_name: String,
+        sha256_hex: String,
     },
     /// `on_conflict = "replace"` or `dedupe = "replace"` queued an overwrite.
     Replace {
@@ -107,6 +114,8 @@ pub enum HealthKind {
     MissingSource,
     /// Placement recorded in `placements` is missing from disk.
     MissingDestination,
+    /// Leading bytes don't match the file's extension.
+    ContentMismatch,
 }
 
 /// Compose the full pipeline from scan output into a [`Plan`].
@@ -178,6 +187,7 @@ pub fn plan(
     });
 
     let match_sets = compile_match_sets(&profile.outputs)?;
+    let retired = state.load_retired()?;
 
     // In-batch state: peeked seqs are not reserved, so the planner tracks
     // per-bucket counters and claimed paths locally for the lifetime of this call.
@@ -194,6 +204,7 @@ pub fn plan(
             profile,
             &ready_file,
             &match_sets,
+            &retired,
             &mut bucket_next,
             &mut claimed_paths,
             &mut placed_in_batch,
@@ -249,6 +260,24 @@ fn compute_one(
     cache: &HashMap<String, CachedFileEntry>,
 ) -> std::result::Result<Computed, HealthEntry> {
     let classified = classify_scanned(profile, &file);
+
+    match sniff::content_matches(&file.absolute_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(HealthEntry {
+                kind: HealthKind::ContentMismatch,
+                path: file.absolute_path.clone(),
+                detail: None,
+            });
+        }
+        Err(e) => {
+            return Err(HealthEntry {
+                kind: HealthKind::HashFailed,
+                path: file.absolute_path.clone(),
+                detail: Some(e.to_string()),
+            });
+        }
+    }
 
     let sha256 = match resolve_hash(&file, cache) {
         Ok(b) => b,
@@ -335,6 +364,7 @@ fn plan_one(
     profile: &Profile,
     ready: &ReadyFile,
     match_sets: &BTreeMap<String, GlobSet>,
+    retired: &HashSet<String>,
     bucket_next: &mut BTreeMap<(String, String), u64>,
     claimed_paths: &mut BTreeSet<(String, PathBuf)>,
     placed_in_batch: &mut BTreeMap<(String, String), PathBuf>,
@@ -356,6 +386,15 @@ fn plan_one(
             continue;
         }
         routed = true;
+
+        if retired.contains(&ready.sha256_hex) {
+            plan.actions.push(PlannedAction::SkipRetired {
+                src: ready.file.absolute_path.clone(),
+                output_name: output.name.clone(),
+                sha256_hex: ready.sha256_hex.clone(),
+            });
+            continue;
+        }
 
         let dir = render_directory(output, ready, &profile.templates.fallbacks)?;
         let scope_key =

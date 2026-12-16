@@ -56,6 +56,7 @@ fn verify_subcommand_succeeds_on_empty_library() {
     fs::write(tmp.path().join("photos.toml"), MINIMAL_PROFILE).unwrap();
     bin()
         .env("SHELF_CONFIG_DIR", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
         .args(["verify", "photos"])
         .assert()
         .success();

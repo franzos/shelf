@@ -25,8 +25,8 @@ target documents, invoices, downloads, or anything with file-level metadata.
   treated as distinct files.
 - **Atomic file ops**. Temp + fsync + rename — a crash never leaves a
   half-written file at the destination.
-- **Health checks**: truncated files, missing capture date, hash drift,
-  orphan files, unrouted files.
+- **Health checks**: truncated files, content that doesn't match the
+  extension, missing capture date, hash drift, orphan files, unrouted files.
 - **Run history & revert**. Every `shelf run` is logged; `shelf revert <id>`
   undoes a prior run, op-mode-aware.
 - **Ad-hoc imports** via `--from /path` — point shelf at any directory and
@@ -84,6 +84,7 @@ shelf health [profile] [--sample N]                    # diagnostic report
 shelf verify [profile] [--full | --sample N]           # rehash placements, flag drift
 shelf runs   [profile] [<id>] [--limit N]              # run history; <id> shows placements
 shelf revert [profile] <id> [--dry-run] [--force]      # undo a prior run
+shelf retire [profile] [--dry-run] -- <path>...        # delete placed files, never place again
 shelf status                                           # all profiles, counts, last run
 shelf list                                             # profiles in the config dir
 ```
@@ -117,6 +118,8 @@ Each row carries a status:
   without a finished row. Treat as "run again or revert manually".
 - `reverted by <id>` — already undone by a later revert.
 
+The `kind` column is `run`, `revert` or `retire`; the trailing `retired` column counts the placements a retire run removed. A retired file's sha256 is recorded once per profile, so that content isn't placed again into any of the profile's outputs, not just the one it was retired from.
+
 `shelf revert <id>` undoes a run. The op mode is remembered per placement:
 copy/hardlink/symlink reverts delete the destination; move reverts put the
 file back at its original source path.
@@ -131,15 +134,28 @@ shelf revert 42 --force            # override safety checks
 Safety checks refuse without `--force` when the destination has drifted
 (someone edited the placed file) or when a move-revert would clobber an
 existing source path. A few refusals are unconditional — `--force` won't
-bypass them: the target run doesn't exist, was itself a dry-run, or was
-itself a revert.
+bypass them: the target run doesn't exist, was itself a dry-run, or isn't
+a `run` (a revert or a retire).
+
+## Retire
+
+`shelf retire` deletes placed library files and makes sure shelf never places their content again:
+
+```bash
+shelf retire photos -- /library/2020/2020-04-01_01898.jpg
+shelf retire photos --dry-run -- a.jpg b.jpg   # prints `would retire` lines
+```
+
+Each path is looked up among the profile's placements (a symlinked spelling of an output root works). shelf deletes the file, drops the placement row and records the source sha256 in the `retired` table; the source is never touched. Later runs show that content as `skip-retired` (with `--all`) in every output of the profile. A file that's already gone counts as deleted, so a retire can be repeated. A `move` placement whose source no longer exists is refused, since the library file is the only copy.
+
+Each retired file prints `retire\t<output>\t<dest>\tsrc=<source>` on stdout. Unknown paths (`unknown\t<path>`), refusals (`refused\t<path>\tonly copy`) and errors (`error\t<path>\t<reason>`) go to stderr, the other paths are still retired, and the exit code is 1. A retire run is listed by `shelf runs` and can't be reverted.
 
 ## Exit codes
 
 | Code | Meaning                                            |
 | ---- | -------------------------------------------------- |
 | 0    | Success                                            |
-| 1    | Runtime error (I/O, SQLite, walk, hash, ...)       |
+| 1    | Runtime error (I/O, SQLite, walk, hash, ...), or `retire` failed for a path |
 | 2    | Structural error (profile not found, validation)   |
 | 3    | `--strict` promoted health entries to failure      |
 | 4    | `health` / `verify` found issues                   |
@@ -191,6 +207,10 @@ filename  = "{yyyy}-{mm}-{dd}_{seq:05}"
 command = ["vitrine", "index"]
 ```
 
+`[filters]` globs match the path relative to the input root, case-insensitive. `**/._*` (AppleDouble) and `**/.DS_Store` are always excluded on top of `exclude`.
+
+Files whose first bytes don't match their extension (JPEG, PNG, GIF, WebP, TIFF and TIFF-based raw, HEIC/HEIF/AVIF/CR3, JXL, MP4/M4V/MOV) are skipped during planning and reported as `health: content-mismatch`. `shelf health` reports the same for files already in an output. Other extensions aren't checked.
+
 `[post_run]` runs `command` (an argv list, no shell) after a `shelf run` has placed files and recorded its run. It doesn't run on `--dry-run`, `plan`, or `revert`. The command inherits stdout and stderr and gets `SHELF_RUN_ID`, `SHELF_PROFILE`, `SHELF_STATE_DB` (absolute path), `SHELF_PLACED` (files placed by this run) and `SHELF_OUTPUTS` (output paths joined with `:`). If the command can't be started or exits non-zero, shelf prints a warning and the run's exit code is unchanged.
 
 ## A note on safety
@@ -217,16 +237,7 @@ your edit survives. `shelf verify --full` notes the byte mismatch as
 `health: drift`; advisory, no action.
 
 **What if I delete a destination file?**
-The placement row still says "this sha256 is placed here," so dedupe treats
-the source as handled and **does not** re-place it. `shelf health` surfaces
-the absence as `missing-destination`. To get it back, drop the placement row
-and rerun:
-
-```bash
-sqlite3 ~/.local/share/shelf/photos.db \
-  "DELETE FROM placements WHERE dest_path = '/path/to/file.jpg';"
-shelf run photos
-```
+Use `shelf retire photos -- /path/to/file.jpg` instead of `rm`: it deletes the file, drops the placement row and keeps shelf from placing that content again. If you already deleted it by hand, `shelf health` reports `missing-destination`; running `shelf retire` on the same path cleans up the row and records the tombstone.
 
 **What if I rename or move a destination file (e.g. organizing into albums)?**
 The original path shows up as `missing-destination`, the new path as `orphan`.
@@ -240,7 +251,13 @@ Rerunning just won't see that source again.
 **Why doesn't shelf re-place files I deleted from the destination?**
 On purpose. A tool that "noticed" your culls and re-added them would be
 infuriating for a photo library. To force re-handling, drop the placement
-row (above).
+row and rerun:
+
+```bash
+sqlite3 ~/.local/share/shelf/photos.db \
+  "DELETE FROM placements WHERE dest_path = '/path/to/file.jpg';"
+shelf run photos
+```
 
 **How do I start over with a profile?**
 Delete the state DB and the destination tree, then rerun:

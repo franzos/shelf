@@ -12,7 +12,8 @@ kept in a per-profile SQLite DB so reruns are cheap and idempotent.
 
 EXIT CODES
     0   success.
-    1   runtime error (io, sqlite, hash, template render, ...).
+    1   runtime error (io, sqlite, hash, template render, ...), or
+        `shelf retire` failed for at least one path.
     2   structural error: profile not found, validation failed,
         unimplemented subcommand, or clap argument mismatch.
     3   --strict: planning surfaced one or more health entries.
@@ -37,6 +38,9 @@ EXAMPLES
     # See past runs, then undo one.
     shelf runs photos
     shelf revert 42
+
+    # Delete a placed file and never place it again.
+    shelf retire photos -- /library/2020/2020-04-01_01898.jpg
 ";
 
 #[derive(Debug, Parser)]
@@ -86,8 +90,8 @@ pub struct RunArgs {
     pub from: Vec<PathBuf>,
 
     /// Show every action and health entry. Without it, `skip-duplicate`,
-    /// `skip-conflict`, and `health: missing-date` lines are hidden — the
-    /// summary still reports their counts.
+    /// `skip-conflict`, `skip-retired`, and `health: missing-date` lines are
+    /// hidden — the summary still reports their counts.
     #[arg(long)]
     pub all: bool,
 }
@@ -144,6 +148,15 @@ pub struct RevertArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct RetireArgs {
+    /// Profile name. Optional when exactly one profile exists.
+    pub profile: Option<String>,
+    /// Placed library files to retire, after `--`.
+    #[arg(last = true, required = true, value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+}
+
 /// Subcommand surface. Read-only commands (`status`, `list`, `health`,
 /// `runs`) ignore the global `--dry-run` flag.
 ///
@@ -157,24 +170,26 @@ pub struct RevertArgs {
 /// replace\t<output>\t<src>\t<dst>\tseq=<N>
 /// skip-duplicate\t<output>\t<src>\texisting=<dst>
 /// skip-conflict\t<output>\t<src>\tdst=<dst>
+/// skip-retired\t<output>\t<src>\tsha256=<hex>
 /// health: unrouted\t<path>
 /// health: missing-date\t<path>
 /// health: unclassified\t<path>
 /// health: walk-error\t<path>
 /// health: extract-failed\t<path>
 /// health: hash-failed\t<path>
+/// health: content-mismatch\t<path>
 /// ```
 ///
-/// By default, `skip-duplicate`, `skip-conflict`, and `health: missing-date`
-/// are suppressed so reruns over an established library are quiet. Pass
+/// By default, `skip-duplicate`, `skip-conflict`, `skip-retired`, and
+/// `health: missing-date` are suppressed so reruns over an established library are quiet. Pass
 /// `--all` to see every action and health entry. The summary line on stderr
 /// always reports counts for suppressed categories.
 ///
 /// A one-line summary follows on stderr:
 ///
 /// ```text
-/// dry-run: 42 would place, 3 would skip, 0 conflict, 0 errors
-/// apply:   42 placed, 0 replaced, 3 skipped, 0 conflict, 0 errors
+/// dry-run: 42 would place, 3 would skip, 0 conflict, 0 health, 1 would skip retired
+/// apply: 42 placed, 0 replaced, 3 skipped-dup, 0 skipped-conflict, 0 failed, 0 health, 1 skipped-retired
 /// ```
 ///
 /// ## `shelf health` output format
@@ -194,13 +209,30 @@ pub struct RevertArgs {
 /// List mode:
 ///
 /// ```text
-/// id\tstarted_at\tprofile\tkind\tdry_run\tplaced\treplaced\tskipped\tfailed\tstatus
+/// id\tstarted_at\tprofile\tkind\tdry_run\tplaced\treplaced\tskipped\tfailed\tstatus\tretired
 /// ```
 ///
 /// Show mode:
 ///
 /// ```text
 /// file_id\top_mode\tsrc\tdst\tseq
+/// ```
+///
+/// ## `shelf retire` output format
+///
+/// One stdout line per retired file (`would retire` under `--dry-run`):
+///
+/// ```text
+/// retire\t<output>\t<dest>\tsrc=<source>
+/// would retire\t<output>\t<dest>\tsrc=<source>
+/// ```
+///
+/// Per-path failures go to stderr and make the exit code 1:
+///
+/// ```text
+/// unknown\t<path>
+/// refused\t<path>\tonly copy
+/// error\t<path>\t<reason>
 /// ```
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -337,7 +369,7 @@ directories that don't exist for a move-revert are created automatically.
 Refused when:
   - The target run doesn't exist.
   - The target was itself a dry-run (nothing to undo).
-  - The target was itself a revert (no nested reverts).
+  - The target was itself a revert (no nested reverts) or a retire.
   - The target was already reverted (use --force to re-revert).
 
 EXAMPLES
@@ -347,4 +379,33 @@ EXAMPLES
     shelf revert 42 --force            # override drift / source-exists checks
 ")]
     Revert(RevertArgs),
+
+    /// Delete placed files and never place their content again.
+    #[command(long_about = "\
+Retire placed library files. Each path is looked up among the profile's \
+placements (symlinked spellings of an output root resolve). For each match \
+shelf deletes the destination file, drops the placement row and records the \
+source sha256 in the `retired` table. Later runs skip that content in every \
+output of the profile (`skip-retired`, shown with --all). The source file is \
+never touched.
+
+Paths go after `--`. A file that is already gone counts as deleted, so a \
+retire can be repeated. A `move` placement whose source no longer exists is \
+refused, since the destination is the only copy. Unknown paths are reported \
+and skipped; any per-path failure makes the exit code 1. Retire runs show up \
+in `shelf runs` and can't be reverted.
+
+OUTPUT
+    retire\t<output>\t<dest>\tsrc=<source>        (stdout)
+    would retire\t<output>\t<dest>\tsrc=<source>  (stdout, --dry-run)
+    unknown\t<path>                              (stderr)
+    refused\t<path>\tonly copy                   (stderr)
+    error\t<path>\t<reason>                      (stderr)
+
+EXAMPLES
+    shelf retire photos -- ~/Pictures/library/2020/2020-04-01_01898.jpg
+    shelf retire photos --dry-run -- a.jpg b.jpg
+    shelf retire -- a.jpg                  # default profile
+")]
+    Retire(RetireArgs),
 }

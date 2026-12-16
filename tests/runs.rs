@@ -13,6 +13,14 @@ fn bin() -> Command {
     Command::cargo_bin("shelf").expect("binary `shelf` not found")
 }
 
+/// JPEG-signed body (SOI + APP0 + EOI) whose content varies with `seed`.
+fn jpeg(seed: u8) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bytes.extend(std::iter::repeat_n(seed, 32));
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes
+}
+
 fn photos_profile(input: &Path, output: &Path, state_db: &Path, mode: &str) -> String {
     format!(
         r#"
@@ -90,7 +98,7 @@ impl Fixture {
 
     fn stage_jpegs(&self, names: &[&str]) {
         for (i, n) in names.iter().enumerate() {
-            let body = vec![u8::try_from(i).unwrap_or(0) + 1; 64];
+            let body = jpeg(u8::try_from(i).unwrap_or(0) + 1);
             fs::write(self.input.join(n), body).unwrap();
         }
     }
@@ -391,7 +399,7 @@ fn revert_continues_past_a_mid_step_filesystem_failure() {
     let staged_names: Vec<String> = months.iter().map(|m| format!("img_{m}.jpg")).collect();
     let mut now = 1_700_000_000_i64;
     for (i, name) in staged_names.iter().enumerate() {
-        let body = vec![u8::try_from(i + 1).unwrap(); 64];
+        let body = jpeg(u8::try_from(i + 1).unwrap());
         fs::write(fx.input.join(name), body).unwrap();
         let mtime = chrono::NaiveDate::from_ymd_opt(2024, u32::try_from(i).unwrap() + 1, 10)
             .unwrap()
@@ -901,4 +909,25 @@ fn unspawnable_post_run_hook_warns_and_exits_zero() {
         .stderr(contains(
             "warning: post_run `/nonexistent/shelf-hook` failed",
         ));
+}
+
+#[test]
+fn run_skips_macos_metadata_files() {
+    let fx = Fixture::new("copy");
+    let profile = fx.config_dir.join("photos.toml");
+    let toml = fs::read_to_string(&profile)
+        .unwrap()
+        .replace(r#"include = ["*.jpg"]"#, "include = []");
+    fs::write(&profile, toml).unwrap();
+    fx.stage_jpegs(&["IMG_1.jpg", "._IMG_1.jpg", ".DS_Store"]);
+    fs::create_dir_all(fx.input.join("sub")).unwrap();
+    fs::write(fx.input.join("sub/._IMG_2.jpg"), jpeg(9)).unwrap();
+    fs::write(fx.input.join("sub/.DS_Store"), jpeg(10)).unwrap();
+
+    fx.cmd()
+        .args(["run", "photos", "--all"])
+        .assert()
+        .success()
+        .stdout(contains("._IMG").not().and(contains(".DS_Store").not()));
+    assert_eq!(placed_files(&fx.output).len(), 1);
 }

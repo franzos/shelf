@@ -10,7 +10,7 @@
 //! - **System timestamps (UTC, millisecond precision):**
 //!   `files.first_seen`, `files.last_seen`, `placements.placed_at`,
 //!   `health.detected_at`, `runs.started_at`, `runs.finished_at`,
-//!   `runs.reverted_at`. Format `%Y-%m-%dT%H:%M:%S%.3fZ`, always UTC.
+//!   `runs.reverted_at`, `retired.retired_at`. Format `%Y-%m-%dT%H:%M:%S%.3fZ`, always UTC.
 //!   The trailing `Z` is load-bearing.
 //! - **Capture timestamps (naive-local, second precision):**
 //!   `files.taken_at`. Format `%Y-%m-%dT%H:%M:%S`, **no timezone suffix**.
@@ -156,12 +156,32 @@ ALTER TABLE placements ADD COLUMN op_mode TEXT;
 CREATE INDEX placements_by_run_id ON placements(run_id);
 ";
 
+/// Retired files.
+///
+/// `retired` is a tombstone keyed by the source sha256 (hex): the planner
+/// skips any file whose content is listed here, in every output of the
+/// profile. `source_path` and `dest_path` record the placement that was
+/// retired. `runs.kind` gains the value `'retire'` (the column has no CHECK
+/// constraint), and `runs.retired` counts tombstoned placements per run.
+const M0005_RETIRED: &str = r"
+CREATE TABLE retired (
+    sha256      TEXT    PRIMARY KEY,
+    source_path TEXT    NOT NULL,
+    dest_path   TEXT    NOT NULL,
+    retired_at  TEXT    NOT NULL,
+    run_id      INTEGER NOT NULL REFERENCES runs(id)
+);
+
+ALTER TABLE runs ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;
+";
+
 pub fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(M0001_INITIAL),
         M::up(M0002_SEQUENCE_SCOPE),
         M::up(M0003_PDF_METADATA),
         M::up(M0004_RUNS),
+        M::up(M0005_RETIRED),
     ])
 }
 
@@ -202,12 +222,17 @@ mod tests {
                 "M0004_RUNS",
                 "ce93e64b7e4b14717346815c889c13054ee93c43b3761423f2bed783e01a0b83",
             ),
+            (
+                "M0005_RETIRED",
+                "4bfa6caf08abdb7addb6064048236537d0ead6de6da67974d5a88692d86f2dac",
+            ),
         ];
         let sources: &[(&str, &str)] = &[
             ("M0001_INITIAL", M0001_INITIAL),
             ("M0002_SEQUENCE_SCOPE", M0002_SEQUENCE_SCOPE),
             ("M0003_PDF_METADATA", M0003_PDF_METADATA),
             ("M0004_RUNS", M0004_RUNS),
+            ("M0005_RETIRED", M0005_RETIRED),
         ];
         assert_eq!(
             sources.len(),

@@ -2,8 +2,8 @@
 //!
 //! Read-only diagnostics over a configured profile. Combines persisted
 //! entries from the `health` table with fresh runtime checks (truncation,
-//! orphans, recomputed missing-date / unclassified, and a drift spot-check
-//! over the N most recent `files` rows).
+//! content mismatch, orphans, recomputed missing-date / unclassified, and a
+//! drift spot-check over the N most recent `files` rows).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::hash::{hex, sha256_file};
 use crate::metadata::quicktime::container_ok;
 use crate::plan::{HealthEntry, HealthKind};
+use crate::sniff;
 use crate::state::State;
 
 /// Default number of recent `files` rows to spot-check for hash drift.
@@ -72,6 +73,13 @@ pub fn check(profile: &Profile, state: &State, sample: usize) -> Result<HealthRe
             }
             if let Some(entry) = truncation_entry(&path)? {
                 entries.push(entry);
+            }
+            if !sniff::content_matches(&path)? {
+                entries.push(HealthEntry {
+                    kind: HealthKind::ContentMismatch,
+                    path: path.clone(),
+                    detail: None,
+                });
             }
         }
     }
@@ -326,6 +334,7 @@ fn parse_health_kind(s: &str) -> Option<HealthKind> {
         "orphan" => Some(HealthKind::Orphan),
         "missing-source" => Some(HealthKind::MissingSource),
         "missing-destination" => Some(HealthKind::MissingDestination),
+        "content-mismatch" => Some(HealthKind::ContentMismatch),
         _ => None,
     }
 }

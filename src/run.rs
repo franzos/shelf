@@ -1,5 +1,5 @@
 //! End-to-end glue used by the CLI for `shelf run`, `plan`, `status`,
-//! `health`, `verify`, `runs`, and `revert`.
+//! `health`, `verify`, `runs`, `revert`, and `retire`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::health::{HealthReport, check as run_health_checks};
 use crate::plan::{HealthEntry, HealthKind, Plan, PlannedAction, plan};
 use crate::progress::Progress;
+use crate::retire::{RetireReport, retire};
 use crate::revert::{RevertOptions, RevertOutcome, RevertRefusal, precheck, revert};
 use crate::scan::{scan, scan_profile};
 use crate::state::{RunCounts, RunId, RunRow, State};
@@ -132,6 +133,7 @@ pub fn run<W: Write, E: Write>(
         skipped_conflict: report.skipped_conflict,
         failed: report.failed.len() as u64,
         health: plan.health.len() as u64,
+        retired: 0,
     };
     state.finish_run(run_id, &counts)?;
 
@@ -325,7 +327,7 @@ pub fn runs_list<W: Write>(
 
     writeln!(
         out,
-        "id\tstarted_at\tprofile\tkind\tdry_run\tplaced\treplaced\tskipped\tfailed\tstatus"
+        "id\tstarted_at\tprofile\tkind\tdry_run\tplaced\treplaced\tskipped\tfailed\tstatus\tretired"
     )
     .map_err(io_stdout)?;
 
@@ -335,7 +337,7 @@ pub fn runs_list<W: Write>(
         let status = run_status(r);
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.id.0,
             r.started_at,
             r.profile,
@@ -346,6 +348,7 @@ pub fn runs_list<W: Write>(
             skipped,
             r.counts.failed,
             status,
+            r.counts.retired,
         )
         .map_err(io_stdout)?;
     }
@@ -412,6 +415,11 @@ pub fn revert_run<W: Write, E: Write>(
             writeln!(err, "revert: {msg}").map_err(io_stderr)?;
             return Err(Error::RevertRefused(msg));
         }
+        Err(RevertRefusal::UnsupportedKind(kind)) => {
+            let msg = format!("run {target_run_id} is a {kind} run; refusing");
+            writeln!(err, "revert: {msg}").map_err(io_stderr)?;
+            return Err(Error::RevertRefused(msg));
+        }
         Err(RevertRefusal::AlreadyReverted { reverted_by }) => {
             let by = reverted_by.map(|b| format!(" by {b}")).unwrap_or_default();
             let msg =
@@ -443,8 +451,46 @@ pub fn revert_run<W: Write, E: Write>(
     Ok(outcome)
 }
 
+/// `shelf retire [profile] -- <paths>...`.
+pub fn retire_run<W: Write, E: Write>(
+    profile_name: Option<&str>,
+    config_override: Option<&Path>,
+    paths: &[PathBuf],
+    dry_run: bool,
+    out: &mut W,
+    err: &mut E,
+) -> Result<RetireReport> {
+    let (resolved_name, _profile_path, profile) = load(profile_name, config_override)?;
+    let mut state = State::open(&resolved_name, &profile)?;
+    let report = retire(
+        &mut state,
+        &resolved_name,
+        &profile,
+        paths,
+        dry_run,
+        out,
+        err,
+    )?;
+    if dry_run {
+        writeln!(
+            err,
+            "dry-run: {} would retire, {} failed",
+            report.retired, report.failed
+        )
+    } else {
+        writeln!(
+            err,
+            "retire: {} retired, {} failed",
+            report.retired, report.failed
+        )
+    }
+    .map_err(io_stderr)?;
+    Ok(report)
+}
+
 /// Write the plan in the stable line-per-action format. When `show_all` is
-/// false, suppresses `SkipDuplicate`, `SkipConflict`, and `MissingDate`.
+/// false, suppresses `SkipDuplicate`, `SkipConflict`, `SkipRetired`, and
+/// `MissingDate`.
 pub fn print_plan<W: Write>(plan: &Plan, show_all: bool, out: &mut W) -> Result<()> {
     for action in &plan.actions {
         match action {
@@ -502,7 +548,21 @@ pub fn print_plan<W: Write>(plan: &Plan, show_all: bool, out: &mut W) -> Result<
                 dst.display()
             )
             .map_err(io_stdout)?,
-            PlannedAction::SkipDuplicate { .. } | PlannedAction::SkipConflict { .. } => {}
+            PlannedAction::SkipRetired {
+                src,
+                output_name,
+                sha256_hex,
+            } if show_all => writeln!(
+                out,
+                "skip-retired\t{}\t{}\tsha256={}",
+                output_name,
+                src.display(),
+                sha256_hex
+            )
+            .map_err(io_stdout)?,
+            PlannedAction::SkipDuplicate { .. }
+            | PlannedAction::SkipConflict { .. }
+            | PlannedAction::SkipRetired { .. } => {}
         }
     }
     for h in &plan.health {
@@ -667,15 +727,16 @@ pub(crate) fn health_kind_str(kind: HealthKind) -> &'static str {
         HealthKind::Orphan => "orphan",
         HealthKind::MissingSource => "missing-source",
         HealthKind::MissingDestination => "missing-destination",
+        HealthKind::ContentMismatch => "content-mismatch",
     }
 }
 
 fn write_summary_dry_run<E: Write>(plan: &Plan, err: &mut E) -> Result<()> {
-    let (would_place, would_skip, would_conflict) = tally(&plan.actions);
+    let (would_place, would_skip, would_conflict, would_skip_retired) = tally(&plan.actions);
     writeln!(
         err,
         "dry-run: {would_place} would place, {would_skip} would skip, \
-         {would_conflict} conflict, {health} health",
+         {would_conflict} conflict, {health} health, {would_skip_retired} would skip retired",
         health = plan.health.len(),
     )
     .map_err(io_stderr)
@@ -685,13 +746,14 @@ fn write_summary_apply<E: Write>(plan: &Plan, report: &ApplyReport, err: &mut E)
     writeln!(
         err,
         "apply: {placed} placed, {replaced} replaced, {sd} skipped-dup, \
-         {sc} skipped-conflict, {failed} failed, {health} health",
+         {sc} skipped-conflict, {failed} failed, {health} health, {sr} skipped-retired",
         placed = report.placed,
         replaced = report.replaced,
         sd = report.skipped_duplicate,
         sc = report.skipped_conflict,
         failed = report.failed.len(),
         health = plan.health.len(),
+        sr = report.skipped_retired,
     )
     .map_err(io_stderr)
 }
@@ -732,18 +794,20 @@ fn run_post_run_hook<E: Write>(
     writeln!(err, "warning: post_run `{program}` failed: {problem}").map_err(io_stderr)
 }
 
-fn tally(actions: &[PlannedAction]) -> (u64, u64, u64) {
+fn tally(actions: &[PlannedAction]) -> (u64, u64, u64, u64) {
     let mut place = 0_u64;
     let mut skip = 0_u64;
     let mut conflict = 0_u64;
+    let mut retired = 0_u64;
     for a in actions {
         match a {
             PlannedAction::Place { .. } | PlannedAction::Replace { .. } => place += 1,
             PlannedAction::SkipDuplicate { .. } => skip += 1,
             PlannedAction::SkipConflict { .. } => conflict += 1,
+            PlannedAction::SkipRetired { .. } => retired += 1,
         }
     }
-    (place, skip, conflict)
+    (place, skip, conflict, retired)
 }
 
 fn io_stdout(source: std::io::Error) -> Error {

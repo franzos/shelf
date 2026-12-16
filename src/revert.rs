@@ -4,6 +4,8 @@
 //! - `copy`, `hardlink`, `symlink`: delete `dest_path`, drop the placements row.
 //! - `move`: move `dest_path` back to `files.source_path`, drop the row.
 //!
+//! Only `run` rows can be reverted; `revert` and `retire` rows are refused.
+//!
 //! Refused without `--force`:
 //! - Destination sha drifted.
 //! - Move-revert: source path already exists.
@@ -70,7 +72,11 @@ pub enum RevertRefusal {
     NotFound,
     DryRunTarget,
     RevertKindTarget,
-    AlreadyReverted { reverted_by: Option<i64> },
+    /// Only `run` rows carry revertible placements.
+    UnsupportedKind(String),
+    AlreadyReverted {
+        reverted_by: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,6 +99,9 @@ pub fn precheck(
     }
     if row.kind == "revert" {
         return Ok(Err(RevertRefusal::RevertKindTarget));
+    }
+    if row.kind != "run" {
+        return Ok(Err(RevertRefusal::UnsupportedKind(row.kind)));
     }
     if row.reverted_at.is_some() && !force {
         return Ok(Err(RevertRefusal::AlreadyReverted {
@@ -183,6 +192,7 @@ pub fn revert<W: Write>(
         skipped_conflict: 0,
         failed: report.failed.len() as u64,
         health: report.warnings,
+        retired: 0,
     };
     state.finish_revert_run(revert_id, target_run_id, &counts)?;
 
@@ -383,5 +393,21 @@ fn io_stdout(source: std::io::Error) -> Error {
     Error::Io {
         path: PathBuf::from("<stdout>"),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precheck_refuses_retire_run() {
+        let mut state = State::open_in_memory().unwrap();
+        let id = state.open_retire_run("photos", false).unwrap();
+        state.finish_run(id, &RunCounts::default()).unwrap();
+        match precheck(&state, id, true).unwrap() {
+            Err(RevertRefusal::UnsupportedKind(kind)) => assert_eq!(kind, "retire"),
+            other => panic!("expected UnsupportedKind, got {other:?}"),
+        }
     }
 }

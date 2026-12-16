@@ -21,6 +21,14 @@ fn bin() -> Command {
     Command::cargo_bin("shelf").expect("binary `shelf` not found")
 }
 
+/// JPEG-signed body (SOI + APP0 + EOI) whose content varies with `seed`.
+fn jpeg(seed: u8) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bytes.extend(std::iter::repeat_n(seed, 32));
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes
+}
+
 /// Profile that accepts `.jpg` and falls back to mtime for the date. Good
 /// enough for a CLI smoke test — no need to fabricate EXIF.
 fn photos_profile(input: &Path, output: &Path, state_db: &Path) -> String {
@@ -139,7 +147,7 @@ impl Fixture {
     fn stage_jpegs(&self, names: &[&str]) {
         for (i, n) in names.iter().enumerate() {
             // Distinct bytes per file so dedupe doesn't collapse them.
-            let body = vec![u8::try_from(i).unwrap_or(0) + 1; 64];
+            let body = jpeg(u8::try_from(i).unwrap_or(0) + 1);
             fs::write(self.input.join(n), body).unwrap();
         }
     }
@@ -256,7 +264,7 @@ fn plan_alias_matches_run_dry_run_output() {
 fn strict_promotes_unrouted_to_exit_3() {
     let fx = Fixture::new(strict_fixture_profile, "photos");
     fx.stage_jpegs(&["a.jpg"]);
-    fx.stage_file("ignored.gif", b"not a real gif but the filter accepts it");
+    fx.stage_file("ignored.gif", b"GIF89a not routed by any output");
 
     bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -270,7 +278,7 @@ fn strict_promotes_unrouted_to_exit_3() {
 fn without_strict_health_entry_still_exits_zero() {
     let fx = Fixture::new(strict_fixture_profile, "photos");
     fx.stage_jpegs(&["a.jpg"]);
-    fx.stage_file("ignored.gif", b"x");
+    fx.stage_file("ignored.gif", b"GIF89a");
 
     bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -334,7 +342,7 @@ fn from_overrides_profile_inputs_for_plan() {
     // at a fresh directory should make the planner walk that one instead.
     let fx = Fixture::new(photos_profile, "photos");
     let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("alt.jpg"), vec![42_u8; 32]).unwrap();
+    fs::write(outside.path().join("alt.jpg"), jpeg(42)).unwrap();
 
     bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -352,8 +360,8 @@ fn from_is_repeatable_and_chains_paths() {
     let fx = Fixture::new(photos_profile, "photos");
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
-    fs::write(dir_a.path().join("alpha.jpg"), vec![1_u8; 32]).unwrap();
-    fs::write(dir_b.path().join("bravo.jpg"), vec![2_u8; 32]).unwrap();
+    fs::write(dir_a.path().join("alpha.jpg"), jpeg(1)).unwrap();
+    fs::write(dir_b.path().join("bravo.jpg"), jpeg(2)).unwrap();
 
     bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -375,7 +383,7 @@ fn from_accepts_relative_paths_via_canonicalization() {
     let outside = tempfile::tempdir().unwrap();
     let nested = outside.path().join("nested");
     fs::create_dir_all(&nested).unwrap();
-    fs::write(nested.join("rel.jpg"), vec![3_u8; 32]).unwrap();
+    fs::write(nested.join("rel.jpg"), jpeg(3)).unwrap();
 
     bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -408,7 +416,7 @@ fn without_from_profile_inputs_drive_the_scan() {
     let fx = Fixture::new(photos_profile, "photos");
     fx.stage_jpegs(&["in_a.jpg"]);
     let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("out_b.jpg"), vec![9_u8; 32]).unwrap();
+    fs::write(outside.path().join("out_b.jpg"), jpeg(9)).unwrap();
 
     let out = bin()
         .env("SHELF_CONFIG_DIR", &fx.config_dir)
@@ -506,6 +514,49 @@ fn rerun_plan_all_shows_skip_duplicate() {
         .assert()
         .success()
         .stdout(contains("skip-duplicate\tlibrary\t"));
+}
+
+#[test]
+fn plan_shows_skip_retired_only_with_all() {
+    let fx = Fixture::new(photos_profile, "photos");
+    fx.stage_jpegs(&["a.jpg"]);
+    bin()
+        .env("SHELF_CONFIG_DIR", &fx.config_dir)
+        .args(["run", "photos"])
+        .assert()
+        .success();
+
+    let src = fx.input.join("a.jpg");
+    let sha = shelf::hash::hex(&shelf::hash::sha256_file(&src).unwrap());
+    let conn = rusqlite::Connection::open(&fx.state_db).unwrap();
+    conn.execute(
+        "INSERT INTO runs (started_at, profile, kind) \
+         VALUES ('2024-03-15T12:00:00.000Z', 'photos', 'retire')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO retired (sha256, source_path, dest_path, retired_at, run_id) \
+         VALUES (?1, ?2, '/lib/a.jpg', '2024-03-15T12:00:00.000Z', last_insert_rowid())",
+        rusqlite::params![&sha, src.to_string_lossy()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let line = format!("skip-retired\tlibrary\t{}\tsha256={sha}\n", src.display());
+    bin()
+        .env("SHELF_CONFIG_DIR", &fx.config_dir)
+        .args(["plan", "photos"])
+        .assert()
+        .success()
+        .stdout(contains("skip-retired").not())
+        .stderr(contains(", 1 would skip retired"));
+    bin()
+        .env("SHELF_CONFIG_DIR", &fx.config_dir)
+        .args(["plan", "photos", "--all"])
+        .assert()
+        .success()
+        .stdout(contains(line));
 }
 
 // ---------------------------------------------------------------------------

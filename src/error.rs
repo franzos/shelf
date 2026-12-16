@@ -179,6 +179,9 @@ pub enum Error {
     #[error("revert refused: {0}")]
     RevertRefused(String),
 
+    #[error("`{}` matches placements in more than one output: {outputs}", path.display())]
+    AmbiguousPlacement { path: PathBuf, outputs: String },
+
     #[error("not implemented in this milestone: `{0}`")]
     Unimplemented(&'static str),
 }

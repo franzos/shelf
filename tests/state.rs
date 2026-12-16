@@ -73,6 +73,7 @@ fn migrations_create_expected_tables() {
     );
     assert!(tables.contains("health"), "missing health: {tables:?}");
     assert!(tables.contains("runs"), "missing runs: {tables:?}");
+    assert!(tables.contains("retired"), "missing retired: {tables:?}");
 }
 
 #[test]

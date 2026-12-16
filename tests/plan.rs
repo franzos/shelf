@@ -340,6 +340,50 @@ kinds = ["video"]
 }
 
 #[test]
+fn content_mismatch_is_reported_and_not_recorded() {
+    let tmp = TempDir::new().unwrap();
+    let in_dir = tmp.path().join("in");
+    let out = tmp.path().join("o");
+    fs::create_dir_all(&in_dir).unwrap();
+
+    write_file(&in_dir, "good.jpg", &exif_jpeg("2024:03:15 12:00:00"), 1);
+    write_file(
+        &in_dir,
+        "appledouble.jpg",
+        b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ",
+        2,
+    );
+
+    let profile = single_output_profile(&out, "skip", "rename", "output");
+    let mut state = State::open_in_memory().unwrap();
+    let cands = vec![
+        Ok(scanned(&in_dir, "good.jpg")),
+        Ok(scanned(&in_dir, "appledouble.jpg")),
+    ];
+    let plan = plan(&mut state, &profile, cands.into_iter(), None).unwrap();
+
+    let mismatches: Vec<_> = plan
+        .health
+        .iter()
+        .filter(|h| h.kind == HealthKind::ContentMismatch)
+        .map(|h| h.path.clone())
+        .collect();
+    assert_eq!(mismatches, vec![in_dir.join("appledouble.jpg")]);
+    assert_eq!(plan.actions.len(), 1, "only good.jpg is planned");
+
+    let files: Vec<String> = state
+        .conn()
+        .prepare("SELECT source_path FROM files")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 1, "files = {files:?}");
+    assert!(files[0].ends_with("good.jpg"), "files = {files:?}");
+}
+
+#[test]
 fn dedupe_skip_emits_skipduplicate_for_second_identical_file() {
     let tmp = TempDir::new().unwrap();
     let in_dir = tmp.path().join("in");
@@ -1160,4 +1204,114 @@ fn snapshot_plan_for_small_fixture() {
     summary.sort();
 
     insta::assert_debug_snapshot!(summary);
+}
+
+fn retire_sha(state: &mut State, sha256_hex: &str) {
+    let run = state.open_retire_run("photos", false).unwrap();
+    state
+        .conn()
+        .execute(
+            "INSERT INTO retired (sha256, source_path, dest_path, retired_at, run_id) \
+             VALUES (?1, '/in/x.jpg', '/lib/x.jpg', '2024-03-15T12:00:00.000Z', ?2)",
+            rusqlite::params![sha256_hex, run.0],
+        )
+        .unwrap();
+}
+
+fn seq_of(plan: &Plan, name: &str) -> Option<u64> {
+    plan.actions.iter().find_map(|a| match a {
+        PlannedAction::Place { src, seq, .. } if src.ends_with(name) => Some(*seq),
+        _ => None,
+    })
+}
+
+#[test]
+fn retired_sha_is_skipped_without_consuming_a_seq() {
+    let tmp = TempDir::new().unwrap();
+    let in_dir = tmp.path().join("in");
+    let out = tmp.path().join("o");
+    fs::create_dir_all(&in_dir).unwrap();
+    write_file(&in_dir, "a.jpg", &exif_jpeg("2024:03:15 09:00:00"), 1);
+    let retired_bytes = exif_jpeg("2024:03:15 10:00:00");
+    write_file(&in_dir, "b.jpg", &retired_bytes, 2);
+    write_file(&in_dir, "c.jpg", &exif_jpeg("2024:03:15 11:00:00"), 3);
+
+    let profile = single_output_profile(&out, "skip", "rename", "output");
+    let mut state = State::open_in_memory().unwrap();
+    retire_sha(
+        &mut state,
+        &shelf::hash::hex(&shelf::hash::sha256_file(&in_dir.join("b.jpg")).unwrap()),
+    );
+
+    let cands = ["a.jpg", "b.jpg", "c.jpg"].map(|n| Ok(scanned(&in_dir, n)));
+    let p = plan(&mut state, &profile, cands.into_iter(), None).unwrap();
+
+    let retired: Vec<_> = p
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            PlannedAction::SkipRetired {
+                src, output_name, ..
+            } => Some((src.clone(), output_name.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retired, vec![(in_dir.join("b.jpg"), "lib".to_string())]);
+    assert_eq!(seq_of(&p, "a.jpg"), Some(1));
+    assert_eq!(
+        seq_of(&p, "c.jpg"),
+        Some(2),
+        "retired file must not take a seq"
+    );
+}
+
+#[test]
+fn retired_sha_wins_over_a_dedupe_hit() {
+    let tmp = TempDir::new().unwrap();
+    let in_dir = tmp.path().join("in");
+    let out = tmp.path().join("o");
+    fs::create_dir_all(&in_dir).unwrap();
+    let bytes = exif_jpeg("2024:03:15 10:00:00");
+    write_file(&in_dir, "b.jpg", &bytes, 1);
+
+    let profile = single_output_profile(&out, "skip", "rename", "output");
+    let mut state = State::open_in_memory().unwrap();
+    let first = plan(
+        &mut state,
+        &profile,
+        vec![Ok(scanned(&in_dir, "b.jpg"))].into_iter(),
+        None,
+    )
+    .unwrap();
+    shelf::apply::apply(&mut state, &profile, &first, None, None).unwrap();
+
+    let again = plan(
+        &mut state,
+        &profile,
+        vec![Ok(scanned(&in_dir, "b.jpg"))].into_iter(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(again.actions[..], [PlannedAction::SkipDuplicate { .. }]),
+        "baseline: {:?}",
+        again.actions
+    );
+
+    retire_sha(
+        &mut state,
+        &shelf::hash::hex(&shelf::hash::sha256_file(&in_dir.join("b.jpg")).unwrap()),
+    );
+    let retired = plan(
+        &mut state,
+        &profile,
+        vec![Ok(scanned(&in_dir, "b.jpg"))].into_iter(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(retired.actions[..], [PlannedAction::SkipRetired { .. }]),
+        "{:?}",
+        retired.actions
+    );
 }

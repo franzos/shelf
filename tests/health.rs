@@ -149,6 +149,30 @@ fn truncated_jpeg_in_output_is_reported() {
 }
 
 #[test]
+fn content_mismatch_in_output_is_reported() {
+    let fx = Fixture::new();
+    fx.stage_well_formed_jpeg("a.jpg", 1);
+    fx.run_once();
+
+    // AppleDouble header under a .jpg name, as placed before sniffing existed.
+    let placed = fx
+        .placed_path("a.jpg")
+        .or_else(|| find_any_jpg(&fx.output))
+        .expect("placed jpg should exist after run");
+    fs::write(&placed, b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ").unwrap();
+
+    bin()
+        .env("SHELF_CONFIG_DIR", &fx.config_dir)
+        .args(["health", "photos"])
+        .assert()
+        .code(4)
+        .stdout(contains(format!(
+            "health: content-mismatch\t{}",
+            placed.display()
+        )));
+}
+
+#[test]
 fn orphan_in_output_tree_is_reported() {
     let fx = Fixture::new();
     fx.stage_well_formed_jpeg("a.jpg", 1);

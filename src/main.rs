@@ -2,11 +2,11 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use clap::Parser;
-use shelf::cli::{Cli, Command, HealthArgs, RevertArgs, RunArgs, RunsArgs, VerifyArgs};
+use shelf::cli::{Cli, Command, HealthArgs, RetireArgs, RevertArgs, RunArgs, RunsArgs, VerifyArgs};
 use shelf::config::{default_config_dir, discover_profiles};
 use shelf::error::Error;
 use shelf::health::DEFAULT_SAMPLE;
-use shelf::run::{health, revert_run, run, runs_list, runs_show, status, verify};
+use shelf::run::{health, retire_run, revert_run, run, runs_list, runs_show, status, verify};
 use tracing_subscriber::EnvFilter;
 
 const EXIT_STRICT_FAIL: u8 = 3;
@@ -30,6 +30,7 @@ fn main() -> ExitCode {
         }
         Ok(DispatchOutcome::HealthFlagged) => ExitCode::SUCCESS,
         Ok(DispatchOutcome::HealthSubcommandFlagged) => ExitCode::from(EXIT_HEALTH_FOUND),
+        Ok(DispatchOutcome::RetireIncomplete) => ExitCode::from(1),
         Err(err) => {
             print_error(&err, verbose);
             match err {
@@ -54,6 +55,8 @@ enum DispatchOutcome {
     /// `shelf health` or `shelf verify` reported one or more entries.
     /// Maps to exit 4 regardless of `--strict`.
     HealthSubcommandFlagged,
+    /// `shelf retire` failed for at least one path. Maps to exit 1.
+    RetireIncomplete,
 }
 
 fn dispatch(cli: &Cli) -> shelf::error::Result<DispatchOutcome> {
@@ -78,6 +81,7 @@ fn dispatch(cli: &Cli) -> shelf::error::Result<DispatchOutcome> {
             cmd_revert(cli, args)?;
             Ok(DispatchOutcome::Ok)
         }
+        Command::Retire(args) => cmd_retire(cli, args),
     }
 }
 
@@ -190,6 +194,26 @@ fn cmd_revert(cli: &Cli, args: &RevertArgs) -> shelf::error::Result<()> {
         &mut err,
     )?;
     Ok(())
+}
+
+fn cmd_retire(cli: &Cli, args: &RetireArgs) -> shelf::error::Result<DispatchOutcome> {
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    let report = retire_run(
+        args.profile.as_deref(),
+        cli.config.as_deref(),
+        &args.paths,
+        cli.dry_run,
+        &mut out,
+        &mut err,
+    )?;
+    if report.failed > 0 {
+        Ok(DispatchOutcome::RetireIncomplete)
+    } else {
+        Ok(DispatchOutcome::Ok)
+    }
 }
 
 /// Disambiguate the optional positional args to `shelf runs`:

@@ -32,6 +32,7 @@ pub struct ApplyReport {
     pub replaced: u64,
     pub skipped_duplicate: u64,
     pub skipped_conflict: u64,
+    pub skipped_retired: u64,
     pub failed: Vec<ApplyFailure>,
 }
 
@@ -183,6 +184,16 @@ fn apply_one(
                 src = %src.display(),
                 dst = %dst.display(),
                 "skip: conflict"
+            );
+        }
+        PlannedAction::SkipRetired {
+            src, output_name, ..
+        } => {
+            report.skipped_retired += 1;
+            tracing::info!(
+                output = %output_name,
+                src = %src.display(),
+                "skip: retired"
             );
         }
     }
